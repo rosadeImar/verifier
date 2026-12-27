@@ -15,6 +15,7 @@ A thread counts as a process, so a library that starts one hangs or fails where 
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import resource
@@ -254,9 +255,18 @@ def subreaper() -> None:
 
 def _children() -> list[int]:
     if sys.platform == "linux":
-        # Each thread has the children it started.
-        lists = Path("/proc/self/task").glob("*/children")
-        return [int(pid) for each in lists for pid in each.read_text().split()]
+        # Each thread has the children it started; an outer fence may grant this thread's alone.
+        try:
+            lists = [
+                Path(f"/proc/self/task/{tid}/children") for tid in os.listdir("/proc/self/task")
+            ]
+        except PermissionError:
+            lists = [Path("/proc/thread-self/children")]
+        found: list[int] = []
+        for each in lists:
+            with contextlib.suppress(FileNotFoundError, ProcessLookupError, PermissionError):
+                found.extend(int(pid) for pid in each.read_text().split())
+        return found
     count = LIBC.proc_listchildpids(os.getpid(), None, 0)
     children = (ctypes.c_int * (count + 1))()
     found = LIBC.proc_listchildpids(os.getpid(), children, ctypes.sizeof(children))

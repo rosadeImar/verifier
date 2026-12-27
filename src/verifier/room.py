@@ -268,7 +268,12 @@ class Child:
 def _forks(order: dict) -> bool:
     """Whether this process may fork its workers. A fork copies only the thread that calls it, so
     what a library runs in threads of its own would be half there."""
-    return order["fork"] and len(os.listdir("/proc/self/task")) == 1
+    if not order["fork"]:
+        return False
+    try:
+        return len(os.listdir("/proc/self/task")) == 1
+    except PermissionError:
+        return threading.active_count() == 1
 
 
 def flush() -> None:
