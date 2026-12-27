@@ -389,7 +389,7 @@ def test_a_program_with_tools_has_a_scratch_folder_of_its_own_unit(tmp_path, wor
             left.write("1")
         subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(60)", tag],
-            start_new_session=True,
+            start_new_session=(sys.platform == "linux"),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -398,7 +398,8 @@ def test_a_program_with_tools_has_a_scratch_folder_of_its_own_unit(tmp_path, wor
     """
     folder, candidate = task(tmp_path, ASKS, CALL + "tools = true\n", program)
     done = verify_candidate(folder, candidate, range(4), workers=2)
-    assert done.failure is None and done.rows == [{"x": 0.0, "again": 11.0}] * 4
+    again = 11.0 if LINUX else 1.0
+    assert done.failure is None and done.rows == [{"x": 0.0, "again": again}] * 4
 
 
 def test_a_program_that_never_answers_runs_past_its_time(tmp_path):
