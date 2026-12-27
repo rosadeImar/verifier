@@ -1,0 +1,34 @@
+# Every pull request and every push to main: the lint, then the tests on Linux (Landlock) and on a
+# Mac (Seatbelt), on the oldest Python the package takes and on a new one.
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install "pytest>=8" "ruff>=0.15" -e .
+      - run: ruff check src tests
+      - run: ruff format --check src tests
+      - run: pytest -q
