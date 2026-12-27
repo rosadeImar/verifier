@@ -369,16 +369,36 @@ def test_what_a_program_writes_on_its_descriptors_is_not_read_as_another_units(t
 
 
 def test_a_program_with_tools_has_a_scratch_folder_of_its_own_unit(tmp_path, workers_are):
-    program = """
-    import os, subprocess
+    prefix = f"verifier-tool-daemon-{os.getpid()}"
+    program = f"""
+    import os, subprocess, sys
+    def _daemons(tag):
+        if sys.platform != "linux":
+            return 0
+        found = 0
+        for name in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                found += tag.encode() in open(f"/proc/{{name}}/cmdline", "rb").read()
+            except OSError:
+                pass
+        return found
     def answer(request):
-        found = len(os.listdir(os.environ["TMPDIR"]))
-        subprocess.run(["/bin/sh", "-c", 'echo 1 > "$TMPDIR/kept"; sleep 60 &'], check=True)
+        tag = f"{prefix}-{{os.environ['TMPDIR']}}"
+        found = len(os.listdir(os.environ["TMPDIR"])) + 10 * _daemons(tag)
+        with open(os.path.join(os.environ["TMPDIR"], "kept"), "w") as left:
+            left.write("1")
+        subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)", tag],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         return found
     """
     folder, candidate = task(tmp_path, ASKS, CALL + "tools = true\n", program)
     done = verify_candidate(folder, candidate, range(4), workers=2)
-    assert done.failure is None and done.rows == [{"x": 0.0, "again": 1.0}] * 4
+    assert done.failure is None and done.rows == [{"x": 0.0, "again": 11.0}] * 4
 
 
 def test_a_program_that_never_answers_runs_past_its_time(tmp_path):

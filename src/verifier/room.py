@@ -709,6 +709,8 @@ def _serve(order: dict) -> None:
         with _alone(tools=False):
             import_ahead(folder, entry)
     fork = _forks(order)
+    if scratch is not None:
+        subreaper()
     while True:
         try:
             _, sent, _, _ = socket.recv_fds(shared, 1, 1)
