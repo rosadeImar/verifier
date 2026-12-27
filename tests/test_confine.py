@@ -39,7 +39,7 @@ def tried(call, *given):
 
 def ran(code: str, *given: object, writable: tuple[Path, ...] = ()) -> str:
     """What `code` prints, run as a room's process is: on a Mac, within its Seatbelt."""
-    argv = [sys.executable, "-c", TRIED + code, *map(str, given)]
+    argv = [sys.executable, "-P", "-c", TRIED + code, *map(str, given)]
     if not LINUX:
         roots = {
             sys.prefix,
@@ -49,7 +49,9 @@ def ran(code: str, *given: object, writable: tuple[Path, ...] = ()) -> str:
         }
         argv = seatbelt_command(argv, readable=map(Path, roots), writable=writable)
     environment = os.environ | ONE_THREAD | {"PYTHONPATH": SOURCE, "PYTHONDONTWRITEBYTECODE": "1"}
-    done = subprocess.run(argv, capture_output=True, text=True, env=environment, timeout=60)
+    done = subprocess.run(
+        argv, capture_output=True, text=True, cwd=SOURCE, env=environment, timeout=60
+    )
     assert done.returncode == 0, done.stderr
     return done.stdout
 
