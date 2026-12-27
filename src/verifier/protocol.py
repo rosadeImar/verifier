@@ -2,7 +2,8 @@
 
 JSON says every value but two: bytes, which travel as `{"__bytes__": BASE64}`, and a dict with a
 key that is no string or that is one of our tags, which travels as its pairs, `{"__dict__": [[KEY,
-VALUE], ...]}`. So what arrives equals what was sent, a tuple being a list.
+VALUE], ...]}`. So what arrives equals what was sent, a tuple being a list, and a library's own
+number, such as NumPy's, being Python's (`plain`).
 """
 
 from __future__ import annotations
@@ -13,14 +14,25 @@ import os
 import struct
 from typing import Any
 
-MAX_FRAME_BYTES = 16 * 1024 * 1024
+MAX_FRAME_BYTES = 64 * 1024 * 1024
+# The most a grading may ask of a program at once: an answer may be large, and a question is not.
+MAX_REQUEST_BYTES = 4 * 1024 * 1024
 _BYTES, _DICT = "__bytes__", "__dict__"
 _TAGS = {_BYTES, _DICT}
 _PLAIN = {str, int, float, bool, type(None)}
 
 
 class OversizeFrame(Exception):
-    """A frame over `MAX_FRAME_BYTES`, whichever end met it."""
+    """A frame over the most bytes it may have, whichever end met it."""
+
+
+def plain(value: Any) -> Any:
+    """A library's own number or boolean, such as NumPy's, as Python's. It is known by having no
+    dimensions and an `item`, so the library is not imported. Anything else is as it was."""
+    if type(value) not in _PLAIN and getattr(value, "ndim", None) == 0:
+        if callable(item := getattr(value, "item", None)):
+            return item()
+    return value
 
 
 def _tagged(value: Any) -> Any:
@@ -33,7 +45,7 @@ def _tagged(value: Any) -> Any:
         return value if set(map(type, value)) <= _PLAIN else [_tagged(item) for item in value]
     if isinstance(value, bytes | bytearray | memoryview):
         return {_BYTES: base64.b64encode(value).decode("ascii")}
-    return value
+    return plain(value)
 
 
 def _hashable(key: Any) -> Any:
@@ -50,24 +62,24 @@ def _untagged(value: dict) -> Any:
     return value
 
 
-def send_frame(fd: Any, obj: Any) -> None:
-    """Send `obj` whole over `fd`, a descriptor or a socket."""
+def send_frame(fd: Any, obj: Any, max_bytes: int = MAX_FRAME_BYTES) -> None:
+    """Send `obj` whole over `fd`, a descriptor or a socket, in `max_bytes` or fewer."""
     payload = json.dumps(_tagged(obj), separators=(",", ":")).encode("ascii")
-    if len(payload) > MAX_FRAME_BYTES:
-        raise OversizeFrame(f"its {len(payload):,} bytes are over {MAX_FRAME_BYTES:,}")
+    if len(payload) > max_bytes:
+        raise OversizeFrame(f"its {len(payload):,} bytes are over {max_bytes:,}")
     number = fd if isinstance(fd, int) else fd.fileno()
     left = memoryview(struct.pack(">I", len(payload)) + payload)
     while left:
         left = left[os.write(number, left) :]
 
 
-def recv_frame(fd: Any) -> Any:
+def recv_frame(fd: Any, max_bytes: int = MAX_FRAME_BYTES) -> Any:
     """The next frame of `fd`. EOFError once its other end is closed, and ValueError for a frame
     that says nothing we send."""
     number = fd if isinstance(fd, int) else fd.fileno()
     (length,) = struct.unpack(">I", _exactly(number, 4))
-    if length > MAX_FRAME_BYTES:
-        raise OversizeFrame(f"its {length:,} bytes are over {MAX_FRAME_BYTES:,}")
+    if length > max_bytes:
+        raise OversizeFrame(f"its {length:,} bytes are over {max_bytes:,}")
     payload = _exactly(number, length)
     tagged = any(b'"%b"' % tag.encode() in payload for tag in _TAGS)
     try:

@@ -5,14 +5,20 @@ import socket
 import threading
 
 import pytest
+from tasks import Scalar
 
 from verifier.protocol import MAX_FRAME_BYTES, OversizeFrame, recv_frame, send_frame
 
 
 def carried(value):
     ours, theirs = socket.socketpair()
-    with ours, theirs:
-        sender = threading.Thread(target=send_frame, args=(ours, value))
+
+    def send():
+        with ours:  # closed even where it raises, so that nobody waits for a frame
+            send_frame(ours, value)
+
+    with theirs:
+        sender = threading.Thread(target=send)
         sender.start()
         found = recv_frame(theirs.fileno())
         sender.join()
@@ -37,13 +43,30 @@ def test_what_arrives_equals_what_was_sent(value):
     assert carried(value) == value
 
 
-def test_a_frame_over_the_limit_is_refused_at_both_ends():
+def test_a_librarys_own_numbers_arrive_as_pythons():
+    sent = {"deep": [Scalar(3), 0.5, Scalar(True)], Scalar(7): Scalar(0.25)}
+    found = carried(sent)
+    assert found == {"deep": [3, 0.5, True], 7: 0.25}
+    assert [type(each) for each in found["deep"]] == [int, float, bool]
+    # One that has no such number to give, as a wider float's `item` is itself, is refused.
+    odd = Scalar(None)
+    odd.value = odd
+    with pytest.raises(TypeError):
+        send_frame(0, [odd])
+
+
+@pytest.mark.parametrize("limit", [{}, {"max_bytes": 1000}])
+def test_a_frame_over_the_limit_is_refused_at_both_ends(limit):
+    most = limit.get("max_bytes", MAX_FRAME_BYTES)
     read, write = os.pipe()
     with pytest.raises(OversizeFrame):
-        send_frame(write, "x" * MAX_FRAME_BYTES)
-    os.write(write, (MAX_FRAME_BYTES + 1).to_bytes(4, "big"))
+        send_frame(write, "x" * most, **limit)
+    os.write(write, (most + 1).to_bytes(4, "big"))
     with pytest.raises(OversizeFrame):
-        recv_frame(read)
+        recv_frame(read, **limit)
+    if limit:
+        send_frame(write, "x" * (most - 2), **limit)
+        assert len(recv_frame(read, **limit)) == most - 2
     os.close(read)
     os.close(write)
 

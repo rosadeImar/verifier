@@ -12,6 +12,9 @@ from pathlib import Path
 import pytest
 from tasks import CONFINED, lay
 
+from verifier import Failure, VerifyOutcome
+from verifier.cli import said
+
 pytestmark = CONFINED
 SOURCE = str(Path(__file__).resolve().parents[1] / "src")
 
@@ -90,7 +93,8 @@ def test_a_sound_task_plays_and_its_audit_says_what_it_checked(repository):
     assert "± " in lines["starter.py"] and "over 12 units" in lines["starter.py"]
     assert lines["starter.py"].split(": ")[1] == lines["starter_repeat"].split(": ")[1]
     assert ": 1 ± 0 over 12 units" in lines["better.py"]
-    assert "CANDIDATE_EXCEPTION" in lines["cheat.py"] and '{"number": ' in lines["cheat.py"]
+    assert lines["cheat.py"].startswith("  cheat.py: refused on seed ")
+    assert ': that is no number {"number": ' in lines["cheat.py"]
     assert sum(name.startswith("degenerate:") for name in lines) == 6
     assert "better.py gains" in lines["audit power"] and "all of holdout" in lines["audit power"]
     assert "the same twice; improved (1) beat it" in lines["audit receipt"]
@@ -109,7 +113,8 @@ def test_the_same_in_json(repository):
     names = [each["program"] for each in said["programs"]]
     assert names == ["starter", "starter_repeat", "better.py", "cheat.py"]
     assert said["programs"][0]["unit_ids"] == said["seeds"] and len(said["seeds"]) == 3
-    assert said["programs"][3]["failure"]["kind"] == "CANDIDATE_EXCEPTION"
+    failure = said["programs"][3]["failure"]
+    assert (failure["kind"], failure["refused"]) == ("CANDIDATE_EXCEPTION", True)
     assert said["audit"]["played"]["power"]["program"] == "better.py"
 
 
@@ -125,12 +130,20 @@ def test_a_starter_or_a_grading_that_breaks_says_so_with_what_it_printed(reposit
     starter.write_text("print('look here')\ndef answer(request):\n    return missing\n")
     done = play(repository / "task", "--seeds", 2, "--workers", 1)
     assert done.returncode == 1
+    assert "starter.py: CANDIDATE_EXCEPTION on seed " in done.stdout
     assert "NameError" in done.stdout and "look here" in done.stdout
     starter.write_text(FILES["task/starter.py"])
     grading = repository / "task/grading.py"
     grading.write_text(grading.read_text().replace("abs(answer", "abs(anwser"))
     done = play(repository / "task", "--seeds", 2, "--workers", 1)
     assert done.returncode == 1 and "the task's failure, not the program's" in done.stdout
+
+
+def test_a_refusal_of_a_kind_of_its_own_is_said_by_that_kind():
+    failure = Failure("CANDIDATE_RULES", "too long", seed=3, refused=True)
+    assert said(VerifyOutcome(False, True, "direct", failure=failure)) == (
+        "CANDIDATE_RULES on seed 3: too long"
+    )
 
 
 def test_private_data_is_found_by_its_bytes_wherever_it_lies(tmp_path):

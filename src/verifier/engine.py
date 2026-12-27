@@ -10,6 +10,7 @@ starts.
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 import os
 import selectors
@@ -21,7 +22,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,7 +42,7 @@ from verifier.program import (
     read_task,
 )
 from verifier.protocol import OversizeFrame, recv_frame, send_frame
-from verifier.room import BOOT, CANDIDATE, PACKAGE, TASK
+from verifier.room import AUTHORS, BOOT, CANDIDATE, PACKAGE, TASK, images
 from verifier.stats import marginal_summary
 
 TIMEOUT = "CANDIDATE_TIMEOUT"
@@ -72,7 +73,9 @@ print(json.dumps([sys.prefix, sys.base_prefix, str(home), *filter(None, sys.path
 class Failure:
     """Why there is no score. `kind` is whose failure it is: `CANDIDATE_EXCEPTION`,
     `CANDIDATE_TIMEOUT` or the kind the grading gave its `Invalid` are the program's, and
-    `TASK_FAILURE` is the task's own. The tails are what the process that failed printed last."""
+    `TASK_FAILURE` is the task's own. `refused` is whether the task's code or the program raised
+    `Invalid`, and not an exception nobody meant, an exit or a deadline. The tails are what the
+    process that failed printed last."""
 
     kind: str
     message: str
@@ -80,6 +83,7 @@ class Failure:
     seed: int | None = None
     stdout_tail: str = ""
     stderr_tail: str = ""
+    refused: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +134,29 @@ def _roots(python: str) -> tuple[Path, ...]:
     return Path(python), *map(Path, dict.fromkeys(json.loads(said.stdout)))
 
 
+def _less(path: Path, apart: Sequence[Path]) -> Iterator[Path]:
+    """What to grant of `path` so that nothing in `apart` is. A fence takes nothing back from a
+    folder it grants, so one that holds any of `apart` is granted by its entries, but for links,
+    each of which would grant what it leads to."""
+    real = path.resolve()
+    if any(real.is_relative_to(each) for each in apart):
+        return
+    if not any(each.is_relative_to(real) for each in apart):
+        yield path
+        return
+    for entry in path.iterdir():
+        if not entry.is_symlink():
+            yield from _less(entry, apart)
+
+
+def _taken(call: Callable, **named: Any) -> dict[str, Any]:
+    """Those of `named` that `call` takes."""
+    takes = inspect.signature(call).parameters
+    if any(each.kind is each.VAR_KEYWORD for each in takes.values()):
+        return named
+    return {name: value for name, value in named.items() if name in takes}
+
+
 class _Tails(threading.Thread):
     """The last of what the processes print, by whose it is. Each `whose` has two pipes."""
 
@@ -178,6 +205,7 @@ class _Crew:
         timeout: float | None,
         confine_fs: bool,
         readable_roots: Iterable[Path],
+        site_dirs: Iterable[Path],
         env: Mapping[str, str] | None,
         wrap_command: Callable[..., Sequence[str]] | None,
     ) -> None:
@@ -189,15 +217,25 @@ class _Crew:
         found = os.environ if env is None else env
         names = INHERITED if env is None else env.keys()
         self._environment = {name: found[name] for name in names if name in found}
-        path = self._environment.get("PATH", "").split(os.pathsep)
-        self.python = os.path.abspath(shutil.which(python) or python)
+        searched = [
+            folder
+            for name in ("PATH", "LD_LIBRARY_PATH")
+            for folder in self._environment.get(name, "").split(os.pathsep)
+        ]
+        python = shutil.which(python, path=self._environment.get("PATH")) or python
+        self.python = os.path.abspath(python)
+        self._site_dirs = list(map(os.path.abspath, site_dirs))
+        held = images(self._environment)
         self._shared = [
             *map(Path, SYSTEM),
             *_roots(self.python),
-            *(Path(folder) for folder in path if os.path.isabs(folder)),
+            *(Path(folder) for folder in searched if os.path.isabs(folder)),
             *map(Path, readable_roots),
+            *map(Path, self._site_dirs),
+            *held,
             Path(PACKAGE),
         ]
+        self._apart = [each.resolve() for image in held if (each := image / AUTHORS).exists()]
         self._cwd, self._fence, self._wrap = cwd, confine_fs, wrap_command
         self.work = Path(tempfile.mkdtemp(prefix="verifier-")).resolve()
         self._tie, self._tied = os.pipe()
@@ -228,14 +266,17 @@ class _Crew:
         hidden: Iterable[Path] = (),
         held: Sequence[int] = (),
         cores: int = 1,
+        threads: int = 1,
     ) -> subprocess.Popen:
         """The process of `role`, with its `order` on its standard input, where no other process
         can read it, and the descriptors `held`. It reads what every process may and `readable`,
-        less any folder that holds what is `hidden` from it."""
+        less any folder that holds what is `hidden` from it. It has `cores` with all it starts,
+        and a library starts `threads` in each."""
         writable = list(writable)
         for folder in writable:
             folder.mkdir(parents=True, exist_ok=True)
-        reads = dict.fromkeys(path for path in (*self._shared, *readable) if path.exists())
+        named = [path for path in (*self._shared, *readable) if path.exists()]
+        reads = dict.fromkeys(part for path in named for part in _less(path, self._apart))
         hides = [path.resolve() for path in hidden]
         granted = [
             path for path in reads if not any(each.is_relative_to(path.resolve()) for each in hides)
@@ -246,13 +287,15 @@ class _Crew:
             "fork": FORK,
             "readable": list(map(str, granted)),
             "writable": list(map(str, writable)),
+            "site_dirs": self._site_dirs,
         }
         argv = [self.python, "-I", "-B", "-c", BOOT, PACKAGE, role]
         wrap = self._wrap
         if wrap is None and self._fence and sys.platform == "darwin":
             wrap = seatbelt_command
         if wrap is not None:
-            argv = list(wrap(argv, readable=granted, writable=writable))
+            more = _taken(wrap, role=role, cores=cores)
+            argv = list(wrap(argv, readable=granted, writable=writable, **more))
         with tempfile.TemporaryFile() as told, self._lock:
             told.write(json.dumps(order).encode())
             told.seek(0)
@@ -262,7 +305,7 @@ class _Crew:
                 stdout=self.tails.written[said, "stdout"],
                 stderr=self.tails.written[said, "stderr"],
                 cwd=self._cwd,
-                env=self._environment | {name: str(cores) for name in ONE_THREAD},
+                env=self._environment | {name: str(threads) for name in ONE_THREAD},
                 pass_fds=(self._tie, *held),
                 start_new_session=True,
             )
@@ -459,6 +502,7 @@ def build_candidate(
     timeout: float | None = None,
     confine_fs: bool = True,
     readable_roots: Iterable[Path] = (),
+    site_dirs: Iterable[Path] = (),
     env: Mapping[str, str] | None = None,
     wrap_command: Callable[..., Sequence[str]] | None = None,
 ) -> BuildOutcome:
@@ -484,6 +528,7 @@ def build_candidate(
         timeout=timeout,
         confine_fs=confine_fs,
         readable_roots=readable_roots,
+        site_dirs=site_dirs,
         env=env,
         wrap_command=wrap_command,
     ) as crew:
@@ -531,6 +576,7 @@ def _built(crew: _Crew, folder: _Folder, role: str, room: Path, built: Path, cor
             hidden=folder.hidden,
             held=[theirs.fileno()],
             cores=cores,
+            threads=cores,
         )
     try:
         said = crew.heard(ours)
@@ -569,9 +615,11 @@ def verify_candidate(
     timeout: float | None = None,
     confine_fs: bool = True,
     readable_roots: Iterable[Path] = (),
+    site_dirs: Iterable[Path] = (),
     env: Mapping[str, str] | None = None,
     ask_model: Callable[[Any], Any] | None = None,
     ask_models: Callable[[list[Any]], Sequence[Any]] | None = None,
+    unit_model: Callable[[str | int | None], Any] | None = None,
     wrap_command: Callable[..., Sequence[str]] | None = None,
 ) -> VerifyOutcome:
     """Verify the program in `candidate_dir` with the grading of `task_dir`, on `seeds` or on the
@@ -586,12 +634,21 @@ def verify_candidate(
     - `confine_fs`: False where a container already holds what its processes read and write.
     - `readable_roots`: folders the task's code and its programs read beyond the system's, the
       Python's and their own.
-    - `env`: the processes' environment, else a few variables of this one.
+    - `site_dirs`: folders of libraries that `python` lacks, which they import from.
+    - `env`: the processes' environment, else a few variables of this one. A task's image, at
+      `/task` or where the `COMPUTE_TASK` in it says, adds its own to it (`room.images`).
     - `ask_model`: answers a request the grading makes of its model, for a task with a `[model]`,
       or `ask_models`, a list of them. What it raises ends the verification and is raised here.
+    - `unit_model`: in place of both, `unit_model(ID)` gives what answers the calls of one unit,
+      made when it first calls: a function of a request, or an object with `answer(request)` and
+      perhaps `answer_all(requests)`, for calls that come together. The `numbers` it then has join
+      the unit's row, and `score(rows)` does not see them. ID is None for the calls of no unit
+      alone, those of `prepare` and of a batch of several units.
     - `wrap_command`: `wrap_command(argv, readable=PATHS, writable=PATHS)` gives the command that
       runs `argv` in a sandbox of the caller's, with those paths where they are and the inherited
-      descriptors open, in place of a Mac's Seatbelt or around Linux's Landlock.
+      descriptors open, in place of a Mac's Seatbelt or around Linux's Landlock. One that takes
+      them is told the process's `role` (`build`, `check`, `verifier` or `program`) and how many
+      `cores` it and all it starts have.
     """
     started, workers = time.monotonic(), max(1, workers)
     try:
@@ -601,12 +658,14 @@ def verify_candidate(
     task = folder.task
     if task.mode == UNGRADED:
         return VerifyOutcome(ok=True, graded=False, mode=UNGRADED)
-    if task.model and ask_model is None and ask_models is None:
+    if task.model and ask_model is None and ask_models is None and unit_model is None:
         raise ValueError("the task's grading calls a model: give ask_model")
+    models = _Models(ask_model, ask_models, unit_model)
     options: dict[str, Any] = {
         "python": python,
         "confine_fs": confine_fs,
         "readable_roots": readable_roots,
+        "site_dirs": tuple(site_dirs),
         "env": env,
         "wrap_command": wrap_command,
     }
@@ -637,13 +696,12 @@ def verify_candidate(
                 )
             timeout = None if timeout is None else max(0.0, timeout - made.wall_seconds)
         built = None if made.built_dir is None else Path(made.built_dir).resolve()
-        asked = ask_model, ask_models
         with _Crew("verifier", "program", cwd=folder.candidate, timeout=timeout, **options) as crew:
             try:
                 _checked_program(folder)
                 if built is not None:
                     folder.refuse_links(built)
-                _verified(crew, folder, built, list(map(int, seeds)), workers, said, asked)
+                _verified(crew, folder, built, list(map(int, seeds)), workers, said, models)
             except _Stopped as stopped:
                 failure = stopped.words
     finally:
@@ -662,13 +720,14 @@ def verify_candidate(
         tails = crew.tails.of("program" if theirs else "verifier")
         return VerifyOutcome(ok=False, failure=Failure(**failure, **tails), **common)
     played = said["units"][: len(said["rows"])]
+    rows = [models.counted(unit[0], row) for unit, row in zip(played, said["rows"], strict=True)]
     return VerifyOutcome(
         ok=True,
         score=said["score"],
-        rows=said["rows"],
+        rows=rows,
         unit_ids=[unit[0] for unit in played],
         groups=[unit[2] for unit in played],
-        marginal=None if task.compare is None else marginal_summary(said["rows"], task.compare),
+        marginal=None if task.compare is None else marginal_summary(rows, task.compare),
         evaluate_seconds=said["seconds"],
         workers=min(workers, len(played)),
         **common,
@@ -682,7 +741,7 @@ def _verified(
     seeds: list[int],
     workers: int,
     said: dict[str, Any],
-    asked: tuple[Callable | None, Callable | None],
+    answering: _Models,
 ) -> None:
     """Start the verifier and, for a grading that asks the program, the programs, and gather what
     the verifier says into `said`."""
@@ -719,11 +778,12 @@ def _verified(
         readable=[task.folder, *reads, *private, *(_links(private[0]).values() if private else ())],
         writable=scratch,
         held=[control.fileno(), *order["models"], *order["programs"]],
+        cores=workers,
     )
     for each in (control, *(theirs for _, theirs in models), *(mine for mine, _ in programs)):
         each.close()
     for mine, _ in models:
-        threading.Thread(target=_answer_models, args=(crew, mine, *asked), daemon=True).start()
+        threading.Thread(target=_answer_models, args=(crew, mine, answering), daemon=True).start()
     room = folder.lay(crew.work / "room") if programs else None
 
     def start_program(number: int) -> None:
@@ -770,25 +830,57 @@ def _verified(
             shares.close()
 
 
-def _answer_models(
-    crew: _Crew, wire: socket.socket, ask_model: Callable | None, ask_models: Callable | None
-) -> None:
-    """Answer the model calls of one worker, those that came together at once."""
+class _Models:
+    """Who answers a grading's model calls: the caller's one function for all of them, or what its
+    `unit_model` gives for each unit, once."""
+
+    def __init__(
+        self,
+        ask_model: Callable[[Any], Any] | None,
+        ask_models: Callable[[list[Any]], Sequence[Any]] | None,
+        unit_model: Callable[[str | int | None], Any] | None,
+    ) -> None:
+        self._ask_model, self._ask_models, self._unit_model = ask_model, ask_models, unit_model
+        self._handlers: dict[str | int | None, Any] = {}
+        self._lock = threading.Lock()
+
+    def answers(self, unit: str | int | None, requests: list[Any]) -> list[Any]:
+        """The answers to the calls of `unit` that came together."""
+        if self._unit_model is not None:
+            with self._lock:
+                if unit not in self._handlers:
+                    self._handlers[unit] = self._unit_model(unit)
+                handler = self._handlers[unit]
+            if len(requests) > 1 and hasattr(handler, "answer_all"):
+                return list(handler.answer_all(requests))
+            return list(map(getattr(handler, "answer", handler), requests))
+        if self._ask_models is not None:
+            return list(self._ask_models(requests))
+        if len(requests) == 1:
+            return [self._ask_model(requests[0])]
+        with ThreadPoolExecutor(len(requests)) as pool:
+            return list(pool.map(self._ask_model, requests))
+
+    def counted(self, unit: str | int, row: dict[str, float]) -> dict[str, float]:
+        """The row of `unit`, with the `numbers` of what answered its calls."""
+        numbers = getattr(self._handlers.get(unit), "numbers", None)
+        if not isinstance(numbers, Mapping):
+            return row
+        return row | {name: float(value) for name, value in numbers.items()}
+
+
+def _answer_models(crew: _Crew, wire: socket.socket, models: _Models) -> None:
+    """Answer the model calls of one worker."""
     while True:
         try:
-            requests = recv_frame(wire)
+            asked = recv_frame(wire)
         except (EOFError, OSError, ValueError):
             return
         try:
-            if ask_models is not None:
-                answers = list(ask_models(requests))
-            elif len(requests) == 1:
-                answers = [ask_model(requests[0])]
-            else:
-                with ThreadPoolExecutor(len(requests)) as pool:
-                    answers = list(pool.map(ask_model, requests))
+            unit, requests = asked["unit"], asked["requests"]
+            answers = models.answers(unit, requests)
             if len(answers) != len(requests):
-                raise ValueError(f"ask_models gave {len(answers)} answers to {len(requests)}")
+                raise ValueError(f"the model gave {len(answers)} answers to {len(requests)}")
         except BaseException as exc:  # noqa: BLE001 - the caller's own, raised to it
             crew.fail(exc)
             return

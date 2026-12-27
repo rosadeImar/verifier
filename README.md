@@ -210,12 +210,22 @@ if done.ok:
     done.score, done.rows, done.marginal["standard_error"]
 else:
     done.failure.kind, done.failure.message, done.failure.public
+    done.failure.refused   # an Invalid was raised, and it was no crash, exit or timeout
 ```
 
-`python=` names another interpreter, one with the task's libraries. It does not need `verifier`
-installed. A task with a `[model]` takes `ask_model=`, your function that answers the grading's
-model calls, so no key enters the sandbox. `data=` names the public and private folders when they
-are not `data/` and `private/` beside the grading.
+`python=` names another interpreter, one with the task's libraries, and `site_dirs=` folders of
+libraries to add to it. It does not need `verifier` installed. `data=` names the public and private
+folders when they are not `data/` and `private/` beside the grading.
+
+A task with a `[model]` takes `ask_model=`, your function that answers the grading's model calls, so
+no key enters the sandbox. To bound or count the calls of each unit, pass `unit_model=` instead:
+`unit_model(unit_id)` returns what answers that unit's calls, a function or an object with
+`answer(request)`. If the object has `numbers`, they join the unit's row.
+
+A task's tools and libraries may come as an image: a folder at `/task`, or where `COMPUTE_TASK` in
+the processes' environment (`env=`) says. Each process imports from its `python/program` and takes on
+the `path` and `variables` of its `environment.json`. No process is granted its `python/lab`, which
+holds the libraries that only the authors of programs have.
 
 ## What holds a program
 
@@ -229,7 +239,8 @@ empty `$TMPDIR` of its own, and whatever it started is killed when it ends.
 That is a fence and not a machine. Landlock does not cover UDP, file metadata such as modes and
 names, or memory use, and a kernel bug is beyond it. To run code from strangers, put each process in
 a container of yours with `wrap_command=`, which is given the command and the paths it may read and
-write, and pass `confine_fs=False` if the container holds the files itself.
+write, and its `role` and `cores` if it takes them, and pass `confine_fs=False` if the container
+holds the files itself.
 
 ## Develop
 

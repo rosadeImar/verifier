@@ -17,21 +17,24 @@ process that prepares again, and the host ends each process group.
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import importlib
 import json
 import math
+import numbers
 import os
 import resource
 import select
 import selectors
 import signal
+import site
 import socket
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +59,7 @@ from verifier.program import (
     load_module,
     program_calls,
 )
-from verifier.protocol import OversizeFrame, recv_frame, send_frame
+from verifier.protocol import MAX_REQUEST_BYTES, OversizeFrame, plain, recv_frame, send_frame
 
 CANDIDATE, TASK = "CANDIDATE_EXCEPTION", "TASK_FAILURE"
 PACKAGE = str(Path(__file__).resolve().parent)
@@ -73,6 +76,12 @@ main(sys.argv[2])
 """
 # How long an `ask_model` waits for the calls of a grading's other threads, to send them together.
 GATHER_SECONDS = 0.003
+# Where a task's image lies: the tools and libraries that were built for the task. `COMPUTE_TASK`
+# names another folder. In it, `environment.json` says what a process's environment gains, one
+# folder holds the libraries of the task's programs and grading, and another those that only the
+# programs' authors have, which no process of ours reads.
+IMAGE = Path("/task")
+ENVIRONMENT, LIBRARIES, AUTHORS = "environment.json", "python/program", "python/lab"
 
 
 class Failed(BaseException):
@@ -80,14 +89,21 @@ class Failed(BaseException):
     stops it."""
 
     def __init__(
-        self, kind: str, message: str, public: dict | None = None, seed: int | None = None
+        self,
+        kind: str,
+        message: str,
+        public: dict | None = None,
+        seed: int | None = None,
+        refused: bool = False,
     ) -> None:
         super().__init__(message)
         self.kind, self.message, self.public, self.seed = kind, message, public or {}, seed
+        self.refused = refused
 
     @property
     def words(self) -> dict[str, Any]:
-        return {name: getattr(self, name) for name in ("kind", "message", "public", "seed")}
+        names = ("kind", "message", "public", "seed", "refused")
+        return {name: getattr(self, name) for name in names}
 
 
 def judged(kind: str, file: Path, call: Callable, *given: Any, seed: int | None = None) -> Any:
@@ -99,7 +115,7 @@ def judged(kind: str, file: Path, call: Callable, *given: Any, seed: int | None 
         failed.seed = seed if failed.seed is None else failed.seed
         raise
     except Invalid as exc:
-        raise Failed(exc.kind, str(exc), exc.public, seed) from None
+        raise Failed(exc.kind, str(exc), exc.public, seed, refused=True) from None
     except BaseException as exc:  # noqa: BLE001 - whatever that code raises is its own
         raise Failed(kind, describe(exc, file), None, seed) from None
 
@@ -109,15 +125,20 @@ def checked_row(row: Any, compare: str | None) -> dict[str, float]:
     if not isinstance(row, dict) or (compare is not None and compare not in row):
         among = "" if compare is None else f", {compare} among them"
         raise ValueError(f"a unit gives a dict of its numbers by name{among}, not {row!r:.200}")
-    for name, value in row.items():
-        if (
-            not isinstance(name, str)
-            or isinstance(value, bool)
-            or not isinstance(value, int | float)
-            or not math.isfinite(value)
-        ):
-            raise ValueError(f"a unit's numbers are finite, and {name!r} is {value!r:.200}")
-    return {name: float(value) for name, value in row.items()}
+    found = {name: _number(value) for name, value in row.items()}
+    for name, number in found.items():
+        if not isinstance(name, str) or number is None:
+            raise ValueError(f"a unit's numbers are finite, and {name!r} is {row[name]!r:.200}")
+    return found
+
+
+def _number(value: Any) -> float | None:
+    """A finite number, Python's or a library's own, as a float. None for anything else, a boolean
+    among them."""
+    value = plain(value)
+    if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value):
+        return None
+    return float(value)
 
 
 # Processes: each kind's own, and those it starts.
@@ -136,6 +157,7 @@ def main(role: str) -> None:
         os.close(tie)
         if order["fence"]:
             restrict(map(Path, order["readable"]), map(Path, order["writable"]))
+    _take_environment(order.get("site_dirs", ()))
     if role == "build" or role == "check":
         _build(role, order)
     elif role == "verifier":
@@ -146,6 +168,34 @@ def main(role: str) -> None:
         _serve(order)
     elif role == "session":
         _session(None, order, order["wire"])
+
+
+def images(environment: Mapping[str, str]) -> list[Path]:
+    """The folders that may be the task's image, for a process of `environment`."""
+    named = environment.get("COMPUTE_TASK")
+    return [each for each in (IMAGE, *([Path(named)] if named else ())) if each.exists()]
+
+
+def _take_environment(site_dirs: Sequence[str]) -> None:
+    """Take on, for this process and all it starts, the environment the task's image says, and,
+    for this process, the image's libraries and those in `site_dirs`. The image's `world` is the
+    environment of the system it was built on, which gives way to the caller's own."""
+    folders = list(site_dirs)
+    for image in images(os.environ):
+        said, libraries = image / ENVIRONMENT, image / LIBRARIES
+        if not said.is_file() and not libraries.is_dir():
+            continue
+        told = json.loads(said.read_text()) if said.is_file() else {}
+        world = told.get("world", {})
+        if path := [*told.get("path", ()), *world.get("path", ())]:
+            os.environ["PATH"] = os.pathsep.join([*path, os.environ.get("PATH", os.defpath)])
+        for name, value in world.get("variables", {}).items():
+            os.environ.setdefault(name, value)
+        os.environ.update(told.get("variables", {}))
+        folders.insert(0, str(libraries))
+        break
+    for folder in filter(os.path.isdir, folders):
+        site.addsitedir(folder)
 
 
 def _keep(tie: int) -> None:
@@ -175,7 +225,7 @@ class Child:
     starts as `role` with the same order and the descriptors `held`."""
 
     def __init__(self, fork: bool, role: str, order: dict, held: Sequence[int], work, *given):
-        self._process = None
+        self._process = self._status = None
         if not fork:
             argv = [sys.executable, "-I", "-B", "-c", BOOT, PACKAGE, role]
             self._process = subprocess.Popen(argv, stdin=subprocess.PIPE, pass_fds=held)
@@ -199,17 +249,20 @@ class Child:
 
     def wait(self) -> str | None:
         """How it ended, None when it ended well."""
-        if self._process is not None:
-            status = self._process.wait()
-        else:
-            status = os.waitstatus_to_exitcode(os.waitpid(self.pid, 0)[1])
+        if self._status is None:
+            if self._process is not None:
+                self._status = self._process.wait()
+            else:
+                self._status = os.waitstatus_to_exitcode(os.waitpid(self.pid, 0)[1])
+        status = self._status
         if status == 0:
             return None
         return f"was killed by signal {-status}" if status < 0 else f"exited with status {status}"
 
     def kill(self) -> None:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(self.pid, signal.SIGKILL)
+        if self._status is None:  # after which its number may be another process's
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(self.pid, signal.SIGKILL)
 
 
 def _forks(order: dict) -> bool:
@@ -369,25 +422,28 @@ def _grade(order: dict, say: Callable[..., None]) -> None:
     pool = None if evaluator == "evaluate_batch" else Pool(grading, prepared, first, workers)
     rows: list[dict[str, float]] = []
     started = time.monotonic()
-    for rung, bound in enumerate(bounds := grading.rungs()):
-        span = range(len(rows), bound)
+    try:
+        for rung, bound in enumerate(bounds := grading.rungs()):
+            span = range(len(rows), bound)
+            if pool is not None:
+                found = pool.rows(span)
+            else:
+                context = dataclasses.replace(
+                    grading.context,
+                    scratch=_enter(scratch and f"{scratch}/batch-{rung}"),
+                    workers=order["workers"],
+                )
+                units = grading.units[span.start : span.stop]
+                found = grading.run(_batch, grading, units, prepared, context)
+            rows += found
+            for some in _parts(found):
+                say(rows=some)
+            if bound != bounds[-1] and grading.run(grading.module.early_stop, list(rows), rung):
+                break
+    finally:
+        # A worker prints nothing once the host is told how the verification went.
         if pool is not None:
-            found = pool.rows(span)
-        else:
-            context = dataclasses.replace(
-                grading.context,
-                scratch=_enter(scratch and f"{scratch}/batch-{rung}"),
-                workers=order["workers"],
-            )
-            units = grading.units[span.start : span.stop]
-            found = grading.run(_batch, grading, units, prepared, context)
-        rows += found
-        for some in _parts(found):
-            say(rows=some)
-        if bound != bounds[-1] and grading.run(grading.module.early_stop, list(rows), rung):
-            break
-    if pool is not None:
-        pool.close()
+            pool.close()
     seconds = time.monotonic() - started
     with _alone(tools):
         score = grading.run(_score, grading, rows)
@@ -399,7 +455,15 @@ def _parts(items: list) -> Iterator[list]:
     return (items[start : start + 1000] for start in range(0, len(items), 1000))
 
 
+def _calling_for(unit: str | int | None, context: Context) -> Context:
+    """`context`, with the calls of its model made for `unit`."""
+    if context.ask_model is None:
+        return context
+    return dataclasses.replace(context, ask_model=context.ask_model.for_unit(unit))
+
+
 def _batch(grading: Grading, units: list[Unit], prepared: Any, context: Context) -> list[dict]:
+    context = _calling_for(units[0].id if len(units) == 1 else None, context)
     rows = list(grading.module.evaluate_batch(units, prepared, context))
     if len(rows) != len(units):
         raise ValueError(f"evaluate_batch gave {len(rows)} rows for {len(units)} units")
@@ -410,9 +474,9 @@ def _score(grading: Grading, rows: list[dict[str, float]]) -> float:
     if any(row.keys() != rows[0].keys() for row in rows):
         raise ValueError("every unit gives the same numbers")
     score = grading.module.score(rows)
-    if isinstance(score, bool) or not isinstance(score, int | float) or not math.isfinite(score):
+    if (number := _number(score)) is None:
         raise ValueError(f"score(rows) gives a finite number, not {score!r:.200}")
-    return float(score)
+    return number
 
 
 class Pool:
@@ -496,6 +560,7 @@ def _work(ready: tuple | None, order: dict, number: int, wire: int) -> None:
         program = order["programs"][number] if order["programs"] else None
         play = Player(grading, prepared, context, program, session)
     except Failed as failed:
+        flush()
         send_frame(wire, {"failure": failed.words})
         return
     while True:
@@ -524,13 +589,14 @@ class Player:
 
     def __call__(self, unit: Unit) -> dict[str, float]:
         module, compare = self.grading.module, self.grading.compare
+        context = _calling_for(unit.id, self.context)
         if self.program is None:
-            return checked_row(module.evaluate_unit(unit, self.prepared, self.context), compare)
+            return checked_row(module.evaluate_unit(unit, self.prepared, context), compare)
         session = self.session or Session(self.program)
-        given = () if self.context.data is None else (self.context.data,)
-        named = {} if self.context.ask_model is None else {"ask_model": self.context.ask_model}
+        given = () if context.data is None else (context.data,)
+        named = {} if context.ask_model is None else {"ask_model": context.ask_model}
         try:
-            row = module.run_scenario(unit.seed, self.context.target, session.ask, *given, **named)
+            row = module.run_scenario(unit.seed, context.target, session.ask, *given, **named)
         finally:
             # The program's failure ends the unit, whatever the grading did with it.
             if session.failed is not None:
@@ -568,7 +634,7 @@ class Session:
             if self.failed is not None:
                 raise self.failed
             try:
-                send_frame(self.wire, request)
+                send_frame(self.wire, request, max_bytes=MAX_REQUEST_BYTES)
             except OversizeFrame as exc:
                 if not self.asked:
                     raise
@@ -615,9 +681,10 @@ class Session:
         raise self.failed
 
     @staticmethod
-    def _refused(kind: str, message: str, public: dict, **_: Any) -> Failed:
+    def _refused(kind: str, message: str, public: dict, refused: bool, **_: Any) -> Failed:
         """What the program's process says of its own failure, which is never the task's."""
-        return Failed(CANDIDATE if kind == TASK else str(kind), str(message), dict(public))
+        kind = CANDIDATE if kind == TASK else str(kind)
+        return Failed(kind, str(message), dict(public), refused=bool(refused))
 
 
 def _serve(order: dict) -> None:
@@ -689,12 +756,19 @@ def _session(calls, order: dict, wire: int, shared: socket.socket | None = None)
 
 
 class Model:
-    """A grading's `ask_model`: the host makes the call. Calls that a grading's threads make at
-    once travel together."""
+    """A grading's `ask_model`: the host makes the call, and is told the unit it is for, None for
+    one of no unit alone. Calls that a grading's threads make at once travel together."""
 
     def __init__(self, wire: int) -> None:
-        self._wire, self._waiting = wire, []
+        self._wire, self._unit, self._waiting = wire, None, []
         self._list, self._turn = threading.Lock(), threading.Lock()
+
+    def for_unit(self, unit: str | int | None) -> Model:
+        """This model for the calls of `unit`, which travel on the same wire, a turn each, and
+        never with another unit's."""
+        bound = copy.copy(self)
+        bound._unit, bound._waiting = unit, []
+        return bound
 
     def __call__(self, request: Any) -> Any:
         call = {"request": request}
@@ -706,7 +780,8 @@ class Model:
             if "answer" not in call:
                 with self._list:
                     calls, self._waiting = self._waiting, []
-                send_frame(self._wire, [each["request"] for each in calls])
+                requests = [each["request"] for each in calls]
+                send_frame(self._wire, {"unit": self._unit, "requests": requests})
                 for each, answer in zip(calls, recv_frame(self._wire), strict=True):
                     each["answer"] = answer
         return call["answer"]

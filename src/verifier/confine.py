@@ -226,9 +226,11 @@ def seatbelt_command(
     readable: Iterable[Path],
     writable: Iterable[Path],
     deny_network: bool = True,
+    **_: object,
 ) -> list[str]:
     """`argv` under a Mac's sandbox: it reads the system's programs, `readable` and `writable`,
-    writes beneath `writable`, and reaches no network unless `deny_network` is False."""
+    writes beneath `writable`, and reaches no network unless `deny_network` is False. What else a
+    `wrap_command` is told of the process changes nothing."""
 
     def quoted(path: str) -> str:
         return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'

@@ -3,6 +3,7 @@ units are then played on all of them."""
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
-from tasks import CONFINED, LINUX, ON_LINUX, task
+from tasks import CONFINED, LINUX, ON_LINUX, lay, task
 
 import verifier
 from verifier import Invalid, Unit, build_candidate, engine, verify_candidate
@@ -49,6 +50,7 @@ def test_a_program_that_prepare_refuses_starts_no_worker(tmp_path, workers_are):
     failure = done.failure
     assert (failure.kind, failure.message) == ("CANDIDATE_RULES", "a bad program")
     assert failure.public == {"line": 3.0} and type(failure.public["line"]) is float
+    assert failure.refused
     # One process imported the grading, and none played.
     assert failure.stdout_tail == "imported\n"
     (program / "program.py").write_text("good")
@@ -232,6 +234,7 @@ def test_a_gradings_own_fault_is_the_tasks_failure(tmp_path, grading, message, w
     folder, program = task(tmp_path, grading + "def evaluate_unit(u, p, c):\n    return {'x': 1}\n")
     failure = verify_candidate(folder, program, [1, 2], workers=2).failure
     assert failure.kind == "TASK_FAILURE" and message in failure.message
+    assert not failure.refused
 
 
 @pytest.mark.parametrize("where", ["prepare", "evaluate_unit"])
@@ -251,29 +254,56 @@ def test_a_grading_whose_process_dies_is_the_tasks_failure(tmp_path, where, work
     assert failure.seed == (8 if where == "evaluate_unit" else None)
 
 
+# What a library's own number is, for a grading that has no such library.
+SCALAR = """
+class Scalar:
+    ndim = 0
+    def __init__(self, value):
+        self.value = value
+    def item(self):
+        return self.value
+"""
+
+
 @pytest.mark.parametrize(
     "row, message",
     [
         ("{'y': 1.0}", "x among them"),
         ("{'x': float('nan')}", "finite"),
         ("{'x': True}", "finite"),
+        ("{'x': Scalar(True)}", "finite"),
+        ("{'x': '1'}", "finite"),
         ("{'x': 1.0, str(unit.seed): 1.0}", "the same numbers"),
         ("[1.0]", "a dict of its numbers"),
     ],
 )
 def test_a_row_is_finite_numbers_by_the_same_names(tmp_path, row, message):
     grading = f"def evaluate_unit(unit, prepared, ctx):\n    return {row}\n"
-    folder, program = task(tmp_path, grading)
+    folder, program = task(tmp_path, SCALAR + grading)
     failure = verify_candidate(folder, program, [1, 2], workers=2).failure
     assert failure.kind == "TASK_FAILURE" and message in failure.message
 
 
-@pytest.mark.parametrize("score", ["float('inf')", "True", "None"])
+def test_a_row_and_a_score_may_be_a_librarys_own_numbers(tmp_path):
+    grading = """
+    from fractions import Fraction
+    def evaluate_unit(unit, prepared, ctx):
+        return {"x": Scalar(unit.seed), "third": Fraction(1, 4)}
+    """
+    folder, program = task(tmp_path, grading)
+    with (folder / "grading.py").open("a") as written:
+        written.write(SCALAR + "def score(rows):\n    return Scalar(sum(r['x'] for r in rows))\n")
+    done = verify_candidate(folder, program, [1, 2])
+    assert done.failure is None and done.score == 3
+    assert done.rows == [{"x": 1.0, "third": 0.25}, {"x": 2.0, "third": 0.25}]
+
+
+@pytest.mark.parametrize("score", ["float('inf')", "True", "None", "Scalar(True)"])
 def test_a_score_is_a_finite_number(tmp_path, score):
     grading = "def evaluate_unit(unit, prepared, ctx):\n    return {'x': 1}\n"
     folder, program = task(tmp_path, grading)
     with (folder / "grading.py").open("a") as written:
-        written.write(f"\ndef score(rows):\n    return {score}\n")
+        written.write(f"\n{SCALAR}def score(rows):\n    return {score}\n")
     failure = verify_candidate(folder, program, [1]).failure
     assert failure.kind == "TASK_FAILURE" and "a finite number" in failure.message
 
@@ -414,6 +444,96 @@ def test_a_callers_sandbox_wraps_each_process_and_is_told_its_paths(tmp_path):
     assert done.failure is None and done.score == 5
     ((readable, writable),) = wrapped
     assert {folder.resolve(), program.resolve()} <= readable and writable == []
+
+
+@ON_LINUX
+def test_a_callers_sandbox_that_asks_is_told_each_processs_role_and_cores(tmp_path):
+    building = "def build_program(program, built):\n    pass\ndef load_program(program, built):\n"
+    building += "    return 1\ndef answer_request(program, request):\n    return program\n"
+    grading = "def run_scenario(seed, target, ask):\n    return {'x': ask(None)}\n"
+    folder, program = task(tmp_path, grading, program_call_py=building)
+    told = []
+
+    def named(argv, *, readable, writable, role, cores=1):
+        told.append((role, cores))
+        return argv
+
+    def whatever(argv, **more):
+        told.append((more["role"], more["cores"]))
+        return argv
+
+    for wrap in (named, whatever):
+        done = verify_candidate(folder, program, [1, 2, 3], workers=2, wrap_command=wrap)
+        assert done.failure is None, done.failure
+        assert told[:2] == [("build", 2), ("verifier", 2)]
+        assert told[2:] == [("program", 1)] * 2
+        told.clear()
+
+
+def test_the_libraries_and_the_python_that_a_caller_names_are_the_processes(tmp_path, workers_are):
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", tmp_path / "venv"], check=True)
+    lay(tmp_path, {"libraries/held.py": "NUMBER = 7\n", "native/libheld.so": "bytes"})
+    grading = """
+    import sys
+    from pathlib import Path
+    import held
+    def evaluate_unit(unit, prepared, ctx):
+        native = Path(Path(ctx.built, "native").read_text())
+        return {"x": held.NUMBER, "native": len((native / "libheld.so").read_text()),
+                "venv": float(sys.prefix == str(native.with_name("venv")))}
+    """
+    building = """
+    import os
+    import held
+    def build_program(program, built):
+        (built / "native").write_text(os.environ["LD_LIBRARY_PATH"])
+    """
+    folder, program = task(tmp_path, grading, program_call_py=building)
+    env = {"PATH": str(tmp_path / "venv/bin"), "LD_LIBRARY_PATH": str(tmp_path / "native")}
+    libraries = (each for each in [tmp_path / "libraries"])
+    done = verify_candidate(
+        folder, program, [1, 2], workers=2, python="python", env=env, site_dirs=libraries
+    )
+    assert done.failure is None, done.failure
+    assert done.rows == [{"x": 7.0, "native": 5.0, "venv": 1.0}] * 2
+
+
+@ON_LINUX
+def test_a_grading_that_fails_has_ended_its_workers_before_it_says_so(tmp_path):
+    grading = """
+    import time
+    from verifier import Invalid
+    def evaluate_unit(unit, prepared, ctx):
+        if unit.seed == 1:
+            raise Invalid("wrong")
+        time.sleep(60)
+    """
+    folder, _ = task(tmp_path, grading)
+    order = {"folder": str(folder), "entry": "", "built": None, "tools": False, "part": "feedback"}
+    order |= {"seeds": [0, 1, 2], "data": None, "compare": "x", "evaluator": "evaluate_unit"}
+    order |= {"isolation": "per_unit", "workers": 3, "scratch": None, "models": [], "programs": []}
+    code = """
+import json, os, sys
+from verifier import room
+try:
+    room._grade(json.loads(sys.argv[1]) | {"fork": sys.argv[2] == "True", "fence": False}, dict)
+except room.Failed as failed:
+    print(failed.message)
+try:
+    print(os.waitpid(-1, os.WNOHANG))
+except ChildProcessError:
+    print("no child")
+"""
+    source = str(Path(verifier.__file__).parents[1])
+    for fork in (True, False):
+        done = subprocess.run(
+            [sys.executable, "-c", code, json.dumps(order), str(fork)],
+            capture_output=True,
+            text=True,
+            env=os.environ | {"PYTHONPATH": source},
+            timeout=50,
+        )
+        assert done.stdout.splitlines() == ["wrong", "no child"], done.stderr
 
 
 def test_a_failure_holds_what_was_printed_last(tmp_path):

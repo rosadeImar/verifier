@@ -37,7 +37,7 @@ from verifier.program import (
     Task,
     read_task,
 )
-from verifier.room import TASK
+from verifier.room import CANDIDATE, TASK
 
 USAGE = """\
 rmd-verifier play FOLDER [--seeds N] [--workers W] [--part feedback|holdout] [--data FOLDER]
@@ -267,14 +267,15 @@ def said(outcome: VerifyOutcome) -> str:
     public = f" {json.dumps(failure.public)}" if failure.public else ""
     if failure.kind == TASK:
         return f"the grading failed{on}: {failure.message} (the task's failure, not the program's)"
-    return f"{failure.kind}{on}: {failure.message}{public}"
+    kind = "refused" if failure.refused and failure.kind == CANDIDATE else failure.kind
+    return f"{kind}{on}: {failure.message}{public}"
 
 
 def _record(name: str, outcome: VerifyOutcome | None) -> dict[str, Any]:
     if outcome is None:
         return {"program": name, "score": None, "failure": {"message": "no such file"}}
     failure = outcome.failure
-    fields = ("kind", "message", "public", "seed", "stdout_tail", "stderr_tail")
+    fields = ("kind", "message", "public", "seed", "refused", "stdout_tail", "stderr_tail")
     return {
         "program": name,
         "score": outcome.score,

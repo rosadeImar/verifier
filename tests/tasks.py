@@ -19,6 +19,18 @@ COMPARE = '\n[score]\ntitle = "Score"\ncompare = "x"\n'
 CALL = '[program]\ncall = "answer"\n'
 
 
+class Scalar:
+    """A number of a library's own, as NumPy's are: of no dimensions, with an `item`."""
+
+    ndim = 0
+
+    def __init__(self, value):
+        self.value = value
+
+    def item(self):
+        return self.value
+
+
 def lay(folder: Path, files: dict[str, str]) -> Path:
     for name, text in files.items():
         (folder / name).parent.mkdir(parents=True, exist_ok=True)

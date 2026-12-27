@@ -145,6 +145,8 @@ def test_a_macs_fence_names_what_it_grants_and_no_network(tmp_path):
     assert "(deny default)" in profile and "network" not in profile
     opened = seatbelt_command(["python"], readable=[], writable=[], deny_network=False)
     assert "(allow network*)" in opened[2]
+    told = seatbelt_command(["python"], readable=[odd], writable=[tmp_path], role="build", cores=2)
+    assert told == [tool, flag, profile, "python"]
 
 
 def test_a_wiped_folder_is_empty_and_what_its_links_name_is_not(tmp_path):
