@@ -233,14 +233,16 @@ On Linux, Landlock (kernel 6.2 or newer) lets each process read the system's fil
 the task's and the program's, and no others, and, unless the task sets `[program] tools = true`,
 write none. The process may start no other process or thread (`evaluate_batch` may), trace nothing,
 and leave nothing running. Newer kernels also refuse it TCP (6.7) and signals to other processes
-(6.12). On macOS, Seatbelt grants files the same way and no network. With `tools`, a unit gets an
-empty `$TMPDIR` of its own, and whatever it started is killed when it ends.
+(6.12), the one that started it among them. On macOS, Seatbelt grants files the same way and no
+network. With `tools`, a unit gets an empty `$TMPDIR` of its own, and whatever it started is killed
+when it ends.
 
 That is a fence and not a machine. Landlock does not cover UDP, file metadata such as modes and
 names, or memory use, and a kernel bug is beyond it. To run code from strangers, put each process in
 a container of yours with `wrap_command=`, which is given the command and the paths it may read and
 write, and its `role` and `cores` if it takes them, and pass `confine_fs=False` if the container
-holds the files itself.
+holds the files itself. What plays a unit, and the program, are then still held to their own
+signals.
 
 ## Develop
 

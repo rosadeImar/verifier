@@ -14,6 +14,7 @@ from tasks import CONFINED, LINUX, ON_LINUX, lay
 from verifier.confine import (
     ONE_THREAD,
     describe,
+    exit_reason,
     has_model,
     landlock,
     seatbelt_command,
@@ -119,6 +120,40 @@ print(tried(os.kill, int(sys.argv[3]), 0))
 
 
 @ON_LINUX
+@pytest.mark.skipif(landlock() < 6, reason="this kernel keeps no signal within a fence")
+@pytest.mark.parametrize("files", [True, False])
+@pytest.mark.parametrize("tools", [True, False])
+def test_a_confined_process_signals_no_other_and_its_parent_still_ends_it(tmp_path, files, tools):
+    code = """
+import signal, time
+scratch = Path(sys.argv[1]) if sys.argv[2] == "True" else None
+read, write = os.pipe()
+child = os.fork()
+if child == 0:
+    confine(scratch, files=sys.argv[3] == "True")
+    said = [tried(os.kill, pid, 0) for pid in (os.getppid(), int(sys.argv[4]), os.getpid())]
+    said.append(tried(Path(sys.argv[1], "..", "out").write_text, "x"))
+    if scratch is not None:
+        tool = subprocess.Popen(["/bin/sleep", "60"])
+        sweep_local()
+        said.append(tried(os.kill, tool.pid, 0))
+    os.write(write, " ".join(said).encode())
+    time.sleep(60)
+os.close(write)
+print(os.read(read, 1000).decode())
+os.kill(child, signal.SIGKILL)
+print(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+"""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    said, ended = ran(code, scratch, tools, files, os.getpid()).splitlines()
+    writes = "PermissionError" if files else "done"
+    swept = ["ProcessLookupError"] if tools else []
+    assert said.split() == ["PermissionError", "PermissionError", "done", writes, *swept]
+    assert ended == "-9"
+
+
+@ON_LINUX
 def test_a_sweep_ends_what_hid_from_its_parent():
     code = '''
 subreaper()
@@ -170,6 +205,12 @@ def test_a_tasks_settings_say_its_data_its_tools_and_its_model(tmp_path):
     assert task_data(tmp_path) == (tmp_path / "data", None, "feedback")
     held = task_data(tmp_path, private_dir=tmp_path / "elsewhere", part="holdout")
     assert held == (tmp_path / "data", tmp_path / "elsewhere", "holdout")
+
+
+def test_an_end_is_told_by_its_status_or_its_signal():
+    assert exit_reason(0) is None
+    assert exit_reason(3) == "exited with status 3"
+    assert exit_reason(-9) == "was killed by signal 9"
 
 
 def test_an_exception_is_described_by_where_it_left_the_file():
