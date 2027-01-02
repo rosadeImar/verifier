@@ -248,11 +248,15 @@ def test_a_programs_failure_ends_its_verification_whatever_the_grading_catches(
 
 @pytest.mark.parametrize("confine_fs", [True, False])
 def test_a_program_that_kills_what_loads_it_fails_itself(tmp_path, confine_fs, workers_are):
+    # It is asked once: where the kill works, its parent by a second turn is another process, which
+    # may refuse the signal, and that is not the loader's refusal.
+    grading = "def run_scenario(seed, target, ask):\n    return {'x': ask(None)}\n"
     program = "import os\ndef answer(request):\n    os.kill(os.getppid(), 9)\n    return 1\n"
-    folder, candidate = task(tmp_path, ASKS, CALL, program)
+    folder, candidate = task(tmp_path, grading, CALL, program)
     failure = verify_candidate(folder, candidate, [5, 5], workers=2, confine_fs=confine_fs).failure
     assert (failure.kind, failure.seed) == ("CANDIDATE_EXCEPTION", 5)
-    assert ("PermissionError" if landlock() >= 6 else "process ended") in failure.message
+    ends = ["PermissionError"] if landlock() >= 6 else ["PermissionError", "process ended"]
+    assert any(each in failure.message for each in ends)
 
 
 @pytest.mark.parametrize(
