@@ -237,8 +237,17 @@ def test_a_gradings_own_fault_is_the_tasks_failure(tmp_path, grading, message, w
     assert not failure.refused
 
 
-@pytest.mark.parametrize("where", ["prepare", "evaluate_unit"])
-def test_a_grading_whose_process_dies_is_the_tasks_failure(tmp_path, where, workers_are):
+# How a process may end, and what is said of it. A Python ignores SIGPIPE until it is told not to.
+ENDS = {
+    "os._exit(3)": "exited with status 3",
+    "os.kill(os.getpid(), 9)": "was killed by signal 9",
+    "signal.signal(13, signal.SIG_DFL), os.kill(os.getpid(), 13)": "was killed by signal 13",
+}
+
+
+@pytest.mark.parametrize("how", ENDS)
+@pytest.mark.parametrize("where", ["prepare", "evaluate_unit", "evaluate_batch", "score"])
+def test_a_grading_whose_process_dies_is_the_tasks_failure(tmp_path, where, how, workers_are):
     grading = """
     import os
     def prepare(path, ctx):
@@ -248,10 +257,91 @@ def test_a_grading_whose_process_dies_is_the_tasks_failure(tmp_path, where, work
     """
     folder, program = task(tmp_path, grading)
     with (folder / "grading.py").open("a") as written:
-        written.write(f"\ndef {where}(*given):\n    os._exit(3)\n")
+        written.write(f"\nimport signal\ndef {where}(*given):\n    {how}\n")
     failure = verify_candidate(folder, program, [8, 8], workers=2).failure
-    assert failure.kind == "TASK_FAILURE" and "the grading's process" in failure.message
+    assert failure.kind == "TASK_FAILURE"
+    assert failure.message == f"the grading's process {ENDS[how]}"
     assert failure.seed == (8 if where == "evaluate_unit" else None)
+
+
+@pytest.mark.parametrize("how", ENDS)
+@pytest.mark.parametrize("role", ["build", "check"])
+def test_a_build_whose_process_dies_says_how(tmp_path, role, how):
+    steps = "import os, signal\ndef build_program(*given):\n    pass\n"
+    steps += f"def check_program(*given):\n    pass\ndef {role}_program(*given):\n    {how}\n"
+    folder, program = task(tmp_path, READS_ITS_BUILD, program_call_py=steps)
+    failure = build_candidate(folder, program, tmp_path / "built").failure
+    assert (failure.kind, failure.message) == ("CANDIDATE_EXCEPTION", f"its {role} {ENDS[how]}")
+
+
+# A process that ends well before it said how it went, and one that says what no frame of ours does
+# and lives on.
+BREAKS_OFF = """
+import contextlib, os, time
+def leaves(*given):
+    os._exit(0)
+def babbles(*given):
+    for number in range(3, 64):
+        with contextlib.suppress(OSError):
+            os.write(number, b"\\xff" * 8)
+    time.sleep(60)
+def evaluate_unit(unit, prepared, ctx):
+    return {"x": 1}
+"""
+
+
+@pytest.mark.parametrize("how", ["leaves", "babbles"])
+def test_a_process_that_breaks_off_fails_and_is_not_waited_for(tmp_path, how):
+    grading, program = task(tmp_path / "grades", f"{BREAKS_OFF}prepare = {how}\n")
+    unit = "def evaluate_unit(unit, prepared, ctx):\n    return {'x': 1}\n"
+    builder = f"{BREAKS_OFF}def build_program(*given):\n    {how}()\n"
+    building, _ = task(tmp_path / "builds", unit, program_call_py=builder)
+    started = time.monotonic()
+    graded = verify_candidate(grading, program, [1]).failure
+    built = build_candidate(building, program, tmp_path / "built").failure
+    assert time.monotonic() - started < engine.GRACE_SECONDS
+    assert (graded.kind, built.kind) == ("TASK_FAILURE", "CANDIDATE_EXCEPTION")
+    if how == "leaves":
+        assert graded.message == "the grading's process ended, saying nothing"
+        assert built.message == "its build ended before it was done"
+
+
+def test_what_is_excluded_is_taken_out_of_every_folder_that_holds_it_or_lies_in_it(tmp_path):
+    lay(tmp_path, {"task/private/sub/answer": "", "task/rules": "", "beside/file": "", "one": ""})
+    root, private = tmp_path.resolve(), tmp_path.resolve() / "task/private"
+    (root / "to-private").symlink_to(private)
+    (root / "to-beside").symlink_to(root / "beside")
+
+    def granted(path, *excluded):
+        return sorted(engine._exclude_paths(path, excluded))
+
+    # What lies in it, by its own name or by a link to it.
+    for path in (private, private / "sub", private / "sub/answer", root / "to-private/sub"):
+        assert granted(path, private) == []
+    # What holds none of it is granted as it is named.
+    assert granted(root / "beside", private) == [root / "beside"]
+    assert granted(root / "to-beside", private) == [root / "to-beside"]
+    assert granted(root, root.parent / "elsewhere") == [root]
+    # What holds some of it is granted by its entries, and no link is followed.
+    beside = [root / "beside", root / "one"]
+    assert granted(root, private) == [*beside, root / "task/rules"]
+    assert granted(root, private, root / "one", private / "sub") == [beside[0], root / "task/rules"]
+    assert granted(root, root / "task/private/none") == [
+        *beside,
+        private / "sub",
+        private.with_name("rules"),
+    ]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists any folder")
+def test_a_folder_that_holds_what_is_excluded_and_cannot_be_listed_grants_nothing(tmp_path):
+    lay(tmp_path, {"shut/private/answer": "", "shut/file": "", "beside": ""})
+    root = tmp_path.resolve()
+    (root / "shut").chmod(0o311)
+    try:
+        assert list(engine._exclude_paths(root, [root / "shut/private"])) == [root / "beside"]
+    finally:
+        (root / "shut").chmod(0o755)
 
 
 # What a library's own number is, for a grading that has no such library.

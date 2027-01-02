@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import threading
 import time
 import zipfile
@@ -13,6 +14,9 @@ import pytest
 from tasks import CALL, CONFINED, LINUX, lay, task
 
 from verifier import engine, verify_candidate
+from verifier.confine import landlock
+from verifier.protocol import send_frame
+from verifier.room import Failed, Session
 
 pytestmark = CONFINED
 
@@ -109,6 +113,25 @@ def test_a_program_reads_neither_the_grading_nor_its_private_data_nor_the_seeds(
     done = verify_candidate(folder, program, [SEED] * 2, workers=2)
     assert done.failure is None
     assert done.rows == [{"x": 0.0, "shown": 1.0, "ours": 1.0}] * 2
+
+
+def test_a_program_reads_what_lies_beside_the_private_data_and_no_part_of_it(tmp_path, workers_are):
+    grading = """
+    def run_scenario(seed, target, ask_program, data):
+        shared = __file__.replace("task/grading.py", "shared/file")
+        names = [data.private / "sub/answers.txt", data.public / "leak/answers.txt"]
+        hidden = [__file__, *map(str, names)]
+        return {"x": ask_program({"paths": hidden}), "shared": ask_program({"paths": [shared]})}
+    """
+    files = {"data__cases_txt": "1", "private__sub__answers_txt": "42"}
+    toml = '[[data]]\npath = "cases.txt"\nscope = "public"\n'
+    folder, program = task(tmp_path, grading, toml + CALL, LOOKS, **files)
+    # A link of the public data leads into the private, and a root the caller names holds both.
+    (folder / "data/leak").symlink_to(folder / "private/sub")
+    lay(tmp_path, {"shared/file": ""})
+    done = verify_candidate(folder, program, [1, 2], workers=2, readable_roots=[tmp_path])
+    assert done.failure is None, done.failure
+    assert done.rows == [{"x": 0.0, "shared": 1.0}] * 2
 
 
 def test_what_loads_the_program_reads_the_target_and_the_grading_is_not_beside_it(
@@ -221,6 +244,33 @@ def test_a_programs_failure_ends_its_verification_whatever_the_grading_catches(
     failure = verify_candidate(folder, candidate, [5, 5], workers=2).failure
     assert failure.kind == "CANDIDATE_EXCEPTION" and message in failure.message
     assert failure.seed == 5 and not failure.refused
+
+
+@pytest.mark.parametrize("confine_fs", [True, False])
+def test_a_program_that_kills_what_loads_it_fails_itself(tmp_path, confine_fs, workers_are):
+    program = "import os\ndef answer(request):\n    os.kill(os.getppid(), 9)\n    return 1\n"
+    folder, candidate = task(tmp_path, ASKS, CALL, program)
+    failure = verify_candidate(folder, candidate, [5, 5], workers=2, confine_fs=confine_fs).failure
+    assert (failure.kind, failure.seed) == ("CANDIDATE_EXCEPTION", 5)
+    assert ("PermissionError" if landlock() >= 6 else "process ended") in failure.message
+
+
+@pytest.mark.parametrize(
+    "said, kind, message",
+    [
+        ([], "TASK_FAILURE", "the process that loads the program ended"),
+        ([{"started": True}], "CANDIDATE_EXCEPTION", "the program's process ended"),
+    ],
+)
+def test_a_loader_that_ends_is_the_programs_failure_once_it_has_started_it(said, kind, message):
+    ours, theirs = socket.socketpair()
+    with ours:
+        with theirs:
+            for frame in said:
+                send_frame(theirs, frame)
+        with pytest.raises(Failed) as failed:
+            Session(ours.fileno())
+    assert (failed.value.kind, failed.value.message) == (kind, message)
 
 
 REFUSING = "from verifier import Invalid\ndef {}:\n    raise Invalid('no', public={{'n': 1}})\n"
